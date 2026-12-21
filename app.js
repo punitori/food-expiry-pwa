@@ -13,6 +13,7 @@ const SAFETY_MARGIN_DAYS = -1; // 安全マージン -1日固定
 const FREEZE_EXTENSION_DAYS = 21; // 凍結スイッチON時の延長日数
 const NOTIFY_THRESHOLD_DAYS = 3; // 期限3日前通知
 const DEFAULT_OPENROUTER_MODEL = "openrouter/free";
+const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 const USER_COLORS = ["#1f6feb", "#18794e", "#c76a00", "#9b36b5", "#d93025", "#0b6bcb"];
 
@@ -190,9 +191,13 @@ function loadSettings() {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.SETTINGS);
     const parsed = raw ? JSON.parse(raw) : {};
+    const rawModel = String(parsed.modelId || "").trim();
+    const safeModel = rawModel && !/^https?:\/\//i.test(rawModel)
+      ? rawModel
+      : DEFAULT_OPENROUTER_MODEL;
     return {
-      apiKey: parsed.apiKey || "",
-      modelId: parsed.modelId || DEFAULT_OPENROUTER_MODEL
+      apiKey: String(parsed.apiKey || "").trim(),
+      modelId: safeModel
     };
   } catch {
     return { apiKey: "", modelId: DEFAULT_OPENROUTER_MODEL };
@@ -375,7 +380,7 @@ JSONのみを返してください:
 {"recipes":[{"name":"料理名","ingredients":["食材名1","食材名2"],"reason":"簡単なポイント"}]}
 `.trim();
 
-  const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+  const response = await fetch(OPENROUTER_CHAT_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -417,7 +422,9 @@ JSONのみを返してください:
     .filter((r) => r && r.name)
     .slice(0, 3)
     .map((r) => {
-      const ingNames = Array.isArray(r.ingredients) ? r.ingredients.map((s) => String(s).trim()).filter(Boolean) : [];
+      const ingNames = Array.isArray(r.ingredients)
+        ? r.ingredients.map((s) => String(s).trim()).filter(Boolean)
+        : [];
       const matched = urgentItems.filter((it) =>
         ingNames.some((ing) => it.name.includes(ing) || ing.includes(it.name))
       );
@@ -581,7 +588,7 @@ JSONのみを返してください:
 {"purchaseDate":"YYYY-MM-DD","foods":[{"name":"食品名","shelfDays":3}]}
 `.trim();
 
-  const response = await fetch("[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)", {
+  const response = await fetch(OPENROUTER_CHAT_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -666,11 +673,18 @@ function parseOcrTextToFoods(rawText) {
       break;
     }
   }
-  const excludeWords = ["合計", "小計", "お預り", "お釣り", "消費税", "対象", "税率", "レジ袋", "ポイント", "クレジット", "電子マネー", "領収", "電話", "TEL", "No."];
+  const excludeWords = [
+    "合計", "小計", "お預り", "お釣り", "消費税", "対象", "税率",
+    "レジ袋", "ポイント", "クレジット", "電子マネー", "領収", "電話", "TEL", "No."
+  ];
   const foods = [];
   for (const line of lines) {
     if (excludeWords.some((w) => line.includes(w))) continue;
-    const cleaned = line.replace(/[¥￥]\s*[\d,]+/g, "").replace(/[\d,]+\s*円/g, "").replace(/[*※＃#]/g, "").trim();
+    const cleaned = line
+      .replace(/[¥￥]\s*[\d,]+/g, "")
+      .replace(/[\d,]+\s*円/g, "")
+      .replace(/[*※＃#]/g, "")
+      .trim();
     if (cleaned.length >= 2 && !/^\d+$/.test(cleaned)) {
       foods.push({ name: cleaned, shelfDays: estimateShelfDaysByName(cleaned) });
     }
@@ -776,7 +790,11 @@ function renderInventory(scopedItems) {
 
   scopedItems.forEach((item) => {
     const card = document.createElement("article");
-    const statusClass = item.remainingDays <= 0 ? "status-danger" : item.remainingDays <= NOTIFY_THRESHOLD_DAYS ? "status-warn" : "status-ok";
+    const statusClass = item.remainingDays <= 0
+      ? "status-danger"
+      : item.remainingDays <= NOTIFY_THRESHOLD_DAYS
+      ? "status-warn"
+      : "status-ok";
     const ownerUser = currentMode === "sharehouse" ? getUserById(item.ownerId) : null;
 
     card.className = `food-card ${statusClass} ${item.isFrozen ? "is-frozen" : ""}`;
@@ -784,8 +802,16 @@ function renderInventory(scopedItems) {
       card.style.borderLeftColor = ownerUser.color;
     }
 
-    const badgeClass = item.remainingDays <= 0 ? "danger" : item.remainingDays <= NOTIFY_THRESHOLD_DAYS ? "warn" : "ok";
-    const badgeText = item.remainingDays < 0 ? `${Math.abs(item.remainingDays)}日超過` : item.remainingDays === 0 ? "本日まで" : `あと${item.remainingDays}日`;
+    const badgeClass = item.remainingDays <= 0
+      ? "danger"
+      : item.remainingDays <= NOTIFY_THRESHOLD_DAYS
+      ? "warn"
+      : "ok";
+    const badgeText = item.remainingDays < 0
+      ? `${Math.abs(item.remainingDays)}日超過`
+      : item.remainingDays === 0
+      ? "本日まで"
+      : `あと${item.remainingDays}日`;
 
     const ownerBadgeHtml = ownerUser
       ? `<span class="owner-badge" style="border:1px solid ${ownerUser.color}"><span class="user-dot" style="background:${ownerUser.color}"></span>${escapeHtml(ownerUser.mark)} ${escapeHtml(ownerUser.name)}</span>`
@@ -948,8 +974,12 @@ testNotifyBtn.addEventListener("click", () => {
 toggleSettingsBtn.addEventListener("click", () => settingsPanel.classList.toggle("hidden"));
 
 saveSettingsBtn.addEventListener("click", () => {
+  const nextModel = apiKeyInput ? modelIdInput.value.trim() : "";
   settings.apiKey = apiKeyInput.value.trim();
-  settings.modelId = modelIdInput.value.trim() || DEFAULT_OPENROUTER_MODEL;
+  settings.modelId = nextModel && !/^https?:\/\//i.test(nextModel)
+    ? nextModel
+    : DEFAULT_OPENROUTER_MODEL;
+  modelIdInput.value = settings.modelId;
   saveSettings();
   updateEngineBadge();
   settingsPanel.classList.add("hidden");
@@ -1033,7 +1063,11 @@ analyzeReceiptBtn.addEventListener("click", async () => {
     }
 
     detectedPurchaseDate.value = result.purchaseDate || todayStr();
-    draftReviewItems = (result.foods || []).map((f) => ({ name: f.name, shelfDays: f.shelfDays, selected: true }));
+    draftReviewItems = (result.foods || []).map((f) => ({
+      name: f.name,
+      shelfDays: f.shelfDays,
+      selected: true
+    }));
     if (draftReviewItems.length === 0) {
       scanStatus.classList.add("error");
       scanStatus.textContent = "食品を抽出できませんでした。手動追加をお使いください。";
