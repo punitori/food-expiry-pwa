@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#1f6feb" />
+  <title>消費期限管理</title>
+  <link rel="stylesheet" href="style.css" />
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-top">
+      <div class="brand">
+        <h1>消費期限管理</h1>
+        <span class="margin-tag">-1日固定</span>
+      </div>
+      <div class="header-btns">
+        <button type="button" id="enableNotifyBtn" class="btn-mini">通知許可</button>
+        <button type="button" id="toggleSettingsBtn" class="btn-mini">AI/API設定</button>
+      </div>
+    </div>
+
+    <div class="mode-bar">
+      <div class="mode-switch" role="tablist" aria-label="モード切替">
+        <button type="button" class="mode-btn active" data-mode="personal">個人</button>
+        <button type="button" class="mode-btn" data-mode="sharehouse">シェアハウス</button>
+      </div>
+      <span id="engineBadge" class="engine-badge">OCR</span>
+    </div>
+
+    <!-- シェアハウス模擬ユーザーバー -->
+    <section id="userBar" class="user-bar hidden" aria-label="シェアハウス利用者切替">
+      <div class="user-switcher-row">
+        <span class="user-bar-label">利用中:</span>
+        <div id="userChips" class="user-chips"></div>
+      </div>
+      <div class="user-add-row">
+        <input type="text" id="newUserNameInput" placeholder="メンバー名を追加（例: 佐藤）" maxlength="16" />
+        <button type="button" id="addUserBtn" class="btn-mini">＋ 追加</button>
+      </div>
+      <div class="user-manage-row">
+        <button type="button" id="editUserBtn" class="btn-mini">利用中を編集</button>
+        <button type="button" id="deleteUserBtn" class="btn-mini btn-mini-danger">利用中を削除</button>
+      </div>
+    </section>
+
+    <!-- AI/API設定パネル -->
+    <section id="settingsPanel" class="settings-panel hidden" aria-label="AIとAPIの設定">
+      <div class="field">
+        <label for="apiKeyInput">OpenRouter API Key（sk-or-v1-... / 任意）</label>
+        <input type="password" id="apiKeyInput" placeholder="sk-or-v1-..." autocomplete="off" />
+      </div>
+
+      <div class="field">
+        <label for="modelIdInput">使用モデルID（推奨: openrouter/free）</label>
+        <input type="text" id="modelIdInput" placeholder="openrouter/free" />
+      </div>
+
+      <div class="settings-actions">
+        <button type="button" id="saveSettingsBtn" class="btn-primary">保存</button>
+        <button type="button" id="clearApiKeyBtn" class="btn-ghost">キー消去</button>
+      </div>
+    </section>
+  </header>
+
+  <main class="container">
+    <!-- 期限3日前通知バナー -->
+    <section id="alertBanner" class="alert-banner hidden" aria-live="polite">
+      <div class="alert-head">
+        <strong id="alertTitle">期限3日前のお知らせ</strong>
+        <button type="button" id="testNotifyBtn" class="btn-mini">通知テスト</button>
+      </div>
+      <p id="alertBody" class="alert-body"></p>
+    </section>
+
+    <!-- レシート撮影・判定エリア -->
+    <section class="card">
+      <label class="camera-box" for="receiptFileInput">
+        <input type="file" id="receiptFileInput" accept="image/*" capture="environment" />
+        <span class="camera-title">📷 レシートを撮影・選択</span>
+        <span class="camera-sub">購入日と食品を自動判定（目安 − 1日）</span>
+      </label>
+
+      <img id="receiptPreview" class="receipt-preview hidden" alt="レシートプレビュー" />
+
+      <div class="action-row">
+        <button type="button" id="analyzeReceiptBtn" class="btn-primary flex-1">
+          期限を自動判定
+        </button>
+        <button type="button" id="openManualBtn" class="btn-outline">
+          ＋ 手動追加
+        </button>
+      </div>
+
+      <p id="scanStatus" class="scan-status" role="status"></p>
+
+      <!-- 抽出結果レビュー -->
+      <div id="reviewSection" class="review-section hidden">
+        <div class="review-header">
+          <h3>抽出結果</h3>
+          <label class="date-inline">
+            購入日
+            <input type="date" id="detectedPurchaseDate" />
+          </label>
+        </div>
+
+        <div id="reviewList" class="review-list"></div>
+
+        <button type="button" id="registerAllBtn" class="btn-primary full-width">
+          選択した食品を登録
+        </button>
+      </div>
+
+      <!-- 手動追加フォーム -->
+      <form id="manualForm" class="manual-form hidden">
+        <div class="field">
+          <label for="manualName">食品名</label>
+          <input type="text" id="manualName" placeholder="例：鶏もも肉" required />
+        </div>
+        <div class="manual-row">
+          <div class="field">
+            <label for="manualPurchaseDate">購入日</label>
+            <input type="date" id="manualPurchaseDate" required />
+          </div>
+          <div class="field">
+            <label for="manualShelfDays">目安日数</label>
+            <input type="number" id="manualShelfDays" min="1" max="3650" value="3" required />
+          </div>
+        </div>
+        <div class="action-row">
+          <button type="submit" class="btn-primary flex-1">追加</button>
+          <button type="button" id="cancelManualBtn" class="btn-ghost">閉じる</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- 期限が近い食材からの料理提案＆一括消費 -->
+    <section class="card recipe-card">
+      <div class="recipe-head">
+        <div>
+          <h2 id="recipeTitle">まとめて消費レシピ提案</h2>
+          <p id="recipeScope" class="recipe-scope"></p>
+        </div>
+        <button type="button" id="refreshRecipeBtn" class="btn-outline">提案を更新</button>
+      </div>
+
+      <div id="recipeSuggestions" class="recipe-list"></div>
+
+      <div id="batchConsumeBox" class="batch-box hidden">
+        <div class="batch-label">消費する食品を選択（提案外も追加可）</div>
+        <div id="batchCheckList" class="batch-checklist"></div>
+        <button type="button" id="batchConsumeBtn" class="btn-primary full-width">
+          選択した食品を一括消費
+        </button>
+      </div>
+    </section>
+
+    <!-- 在庫一覧 -->
+    <section class="inventory-section">
+      <div class="inventory-header">
+        <h2 id="inventoryTitle">個人在庫（期限順）</h2>
+        <div id="summaryPills" class="summary-pills"></div>
+      </div>
+
+      <div id="inventoryList" class="inventory-list"></div>
+      <p id="emptyMessage" class="empty-message hidden">
+        食品はまだ登録されていません。
+      </p>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
