@@ -12,7 +12,7 @@ const STORAGE_KEYS = {
 const SAFETY_MARGIN_DAYS = -1; // 安全マージン -1日固定
 const FREEZE_EXTENSION_DAYS = 21; // 凍結スイッチON時の延長日数
 const NOTIFY_THRESHOLD_DAYS = 3; // 期限3日前通知
-const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"; // 料理提案用（テキスト）
+const DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"; // 料理提案用（テキスト）
 const DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"; // レシート解析用（画像直接送信）
 const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 
