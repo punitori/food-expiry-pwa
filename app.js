@@ -3,7 +3,7 @@
 // ==========================================
 const STORAGE_KEYS = {
   ITEMS: "food_expiry_items_v3",
-  SETTINGS: "food_expiry_settings_v3",
+  SETTINGS: "food_expiry_settings_openrouter_v1",
   USERS: "food_expiry_share_users_v1",
   ACTIVE_USER: "food_expiry_active_user_v1",
   NOTIFY_LOG: "food_expiry_notify_log_v1"
@@ -12,9 +12,9 @@ const STORAGE_KEYS = {
 const SAFETY_MARGIN_DAYS = -1; // 安全マージン -1日固定
 const FREEZE_EXTENSION_DAYS = 21; // 凍結スイッチON時の延長日数
 const NOTIFY_THRESHOLD_DAYS = 3; // 期限3日前通知
-const DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"; // 料理提案用（テキスト）
-const DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"; // レシート解析用（画像直接送信）
-const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
+const DEFAULT_OPENROUTER_MODEL = "openrouter/free"; // 料理提案用（テキスト）
+const DEFAULT_OPENROUTER_VISION_MODEL = "openrouter/free"; // レシート解析用（画像直接送信）
+const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 
 const USER_COLORS = ["#1f6feb", "#18794e", "#c76a00", "#9b36b5", "#d93025", "#0b6bcb"];
 
@@ -190,8 +190,8 @@ function saveItems() {
 
 function normalizeModelId(rawModel) {
   const trimmed = String(rawModel || "").trim();
-  if (!trimmed || /^https?:\/\//i.test(trimmed) || trimmed.includes("openrouter") || trimmed.endsWith(":free")) {
-    return DEFAULT_GROQ_MODEL;
+  if (!trimmed || /^https?:\/\//i.test(trimmed)) {
+    return DEFAULT_OPENROUTER_MODEL;
   }
   return trimmed;
 }
@@ -205,12 +205,24 @@ function loadSettings() {
       modelId: normalizeModelId(parsed.modelId)
     };
   } catch {
-    return { apiKey: "", modelId: DEFAULT_GROQ_MODEL };
+    return { apiKey: "", modelId: DEFAULT_OPENROUTER_MODEL };
   }
 }
 
 function saveSettings() {
   localStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(settings));
+}
+
+function buildOpenRouterHeaders(apiKey) {
+  const referer = typeof window !== "undefined" && window.location?.origin
+    ? window.location.origin
+    : "https://localhost";
+  return {
+    "Content-Type": "application/json",
+    "Authorization": `Bearer ${apiKey}`,
+    "HTTP-Referer": referer,
+    "X-Title": "Food Expiry PWA"
+  };
 }
 
 function loadShareUsers() {
@@ -328,7 +340,7 @@ function evaluateAndNotifyThreeDaysBefore(scopedItems, forceBrowserNotify = fals
 }
 
 // ==========================================
-// 料理提案（Groq AI優先＋ローカルフォールバック）＆一括消費
+// 料理提案（OpenRouter 優先＋ローカルフォールバック）＆一括消費
 // ==========================================
 function buildFallbackRecipeCandidates(scopedItems) {
   if (scopedItems.length === 0) return [];
@@ -362,7 +374,7 @@ function buildFallbackRecipeCandidates(scopedItems) {
   return top;
 }
 
-async function generateRecipesWithGroq(scopedItems) {
+async function generateRecipesWithOpenRouter(scopedItems) {
   const apiKey = (settings.apiKey || "").trim();
   if (!apiKey) throw new Error("APIキーが未設定です");
   const modelId = normalizeModelId(settings.modelId);
@@ -385,12 +397,9 @@ JSONのみを返してください:
 {"recipes":[{"name":"料理名","ingredients":["食材名1","食材名2"],"reason":"簡単なポイント"}]}
 `.trim();
 
-  const response = await fetch(GROQ_CHAT_URL, {
+  const response = await fetch(OPENROUTER_CHAT_URL, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${apiKey}`
-    },
+    headers: buildOpenRouterHeaders(apiKey),
     body: JSON.stringify({
       model: modelId,
       messages: [{ role: "user", content: prompt }],
@@ -400,7 +409,7 @@ JSONのみを返してください:
 
   if (!response.ok) {
     const errBody = await response.text().catch(() => "");
-    throw new Error(`Groqエラー (${response.status}): ${errBody.slice(0, 120)}`);
+    throw new Error(`OpenRouterエラー (${response.status}): ${errBody.slice(0, 120)}`);
   }
 
   const data = await response.json();
@@ -455,10 +464,10 @@ async function requestAiRecipes(scopedItems) {
 
   isGeneratingRecipes = true;
   refreshRecipeBtn.disabled = true;
-  recipeSuggestions.innerHTML = `<p class="recipe-item-meta">AI（Groq）が期限の近い食材から料理を考えています...</p>`;
+  recipeSuggestions.innerHTML = `<p class="recipe-item-meta">AI（OpenRouter）が期限の近い食材から料理を考えています...</p>`;
 
   try {
-    const aiRecipes = await generateRecipesWithGroq(scopedItems);
+    const aiRecipes = await generateRecipesWithOpenRouter(scopedItems);
     if (aiRecipes.length > 0) {
       currentRecipeCandidates = aiRecipes;
       selectedRecipeIndex = 0;
@@ -467,7 +476,7 @@ async function requestAiRecipes(scopedItems) {
       currentRecipeCandidates = buildFallbackRecipeCandidates(scopedItems);
     }
   } catch (err) {
-    console.warn("Groq料理提案エラー:", err);
+    console.warn("OpenRouter料理提案エラー:", err);
     currentRecipeCandidates = buildFallbackRecipeCandidates(scopedItems);
     batchSelectedIds = new Set(currentRecipeCandidates[0]?.matchedIds || []);
   } finally {
@@ -551,7 +560,7 @@ function renderBatchChecklist(scopedItems) {
 }
 
 // ==========================================
-// 画像前処理・Groq画像直接解析・OCRフォールバック
+// 画像前処理・OpenRouter画像直接解析・OCRフォールバック
 // ==========================================
 function preprocessImageForUpload(dataUrl, maxWidth = 1080, quality = 0.82) {
   return new Promise((resolve, reject) => {
@@ -577,9 +586,10 @@ function preprocessImageForUpload(dataUrl, maxWidth = 1080, quality = 0.82) {
   });
 }
 
-async function analyzeReceiptWithGroq(base64Image, mimeType) {
+async function analyzeReceiptWithOpenRouter(base64Image, mimeType) {
   const apiKey = (settings.apiKey || "").trim();
   if (!apiKey) throw new Error("APIキーが未設定です");
+  const modelId = normalizeModelId(settings.modelId) || DEFAULT_OPENROUTER_VISION_MODEL;
 
   const prompt = `
 このレシート画像から購入された「食品」の商品名一覧と、レシート記載の購入日（YYYY-MM-DD形式。不明なら${todayStr()}）を抽出してください。
@@ -590,14 +600,11 @@ JSONのみを返してください:
 {"purchaseDate":"YYYY-MM-DD","foods":[{"name":"食品名","shelfDays":3}]}
 `.trim();
 
-  const response = await fetch(GROQ_CHAT_URL, {
+  const response = await fetch(OPENROUTER_CHAT_URL, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Authorization": `Bearer ${apiKey}`
-    },
+    headers: buildOpenRouterHeaders(apiKey),
     body: JSON.stringify({
-      model: DEFAULT_GROQ_VISION_MODEL,
+      model: modelId,
       messages: [
         {
           role: "user",
@@ -613,7 +620,7 @@ JSONのみを返してください:
 
   if (!response.ok) {
     const errBody = await response.text().catch(() => "");
-    throw new Error(`Groqエラー (${response.status}): ${errBody.slice(0, 120)}`);
+    throw new Error(`OpenRouterエラー (${response.status}): ${errBody.slice(0, 120)}`);
   }
 
   const data = await response.json();
@@ -873,7 +880,7 @@ function escapeHtml(str) {
 
 function updateEngineBadge() {
   const hasKey = Boolean((settings.apiKey || "").trim());
-  engineBadge.textContent = hasKey ? "Groq AI" : "OCR";
+  engineBadge.textContent = hasKey ? "OpenRouter AI" : "OCR";
   engineBadge.classList.toggle("ai-active", hasKey);
 }
 
@@ -1028,11 +1035,11 @@ analyzeReceiptBtn.addEventListener("click", async () => {
   try {
     let result = null;
     if (hasApiKey) {
-      scanStatus.textContent = "AI（Groq）で画像を解析中...";
+      scanStatus.textContent = "AI（OpenRouter）で画像を解析中...";
       try {
-        result = await analyzeReceiptWithGroq(uploadedReceiptBase64, uploadedReceiptMime);
+        result = await analyzeReceiptWithOpenRouter(uploadedReceiptBase64, uploadedReceiptMime);
       } catch (aiErr) {
-        console.warn("Groq画像解析エラー:", aiErr);
+        console.warn("OpenRouter画像解析エラー:", aiErr);
         scanStatus.textContent = `${aiErr.message} → OCRに切り替えます...`;
         result = await analyzeReceiptWithOcr(receiptPreview.src, (pct) => {
           scanStatus.textContent = `OCR解析中... (${pct}%)`;
@@ -1184,7 +1191,7 @@ inventoryList.addEventListener("click", (e) => {
 // ==========================================
 function init() {
   apiKeyInput.value = settings.apiKey || "";
-  modelIdInput.value = settings.modelId || DEFAULT_GROQ_MODEL;
+  modelIdInput.value = settings.modelId || DEFAULT_OPENROUTER_MODEL;
   updateEngineBadge();
   updateNotifyButtonLabel();
   renderAll();
