@@ -12,7 +12,8 @@ const STORAGE_KEYS = {
 const SAFETY_MARGIN_DAYS = -1; // 安全マージン -1日固定
 const FREEZE_EXTENSION_DAYS = 21; // 凍結スイッチON時の延長日数
 const NOTIFY_THRESHOLD_DAYS = 3; // 期限3日前通知
-const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
+const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"; // 料理提案用（テキスト）
+const DEFAULT_GROQ_VISION_MODEL = "meta-llama/llama-4-scout-17b-16e-instruct"; // レシート解析用（画像直接送信）
 const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 
 const USER_COLORS = ["#1f6feb", "#18794e", "#c76a00", "#9b36b5", "#d93025", "#0b6bcb"];
@@ -550,7 +551,7 @@ function renderBatchChecklist(scopedItems) {
 }
 
 // ==========================================
-// 画像前処理・OCR・Groqテキスト整形
+// 画像前処理・Groq画像直接解析・OCRフォールバック
 // ==========================================
 function preprocessImageForUpload(dataUrl, maxWidth = 1080, quality = 0.82) {
   return new Promise((resolve, reject) => {
@@ -576,18 +577,15 @@ function preprocessImageForUpload(dataUrl, maxWidth = 1080, quality = 0.82) {
   });
 }
 
-async function refineOcrTextWithGroq(rawOcrText) {
+async function analyzeReceiptWithGroq(base64Image, mimeType) {
   const apiKey = (settings.apiKey || "").trim();
   if (!apiKey) throw new Error("APIキーが未設定です");
-  const modelId = normalizeModelId(settings.modelId);
 
   const prompt = `
-以下はスーパーのレシートをOCRで読み取ったテキストです。誤字や略称を自然な日本語の「食品名」に補正し、購入日（YYYY-MM-DD形式。不明なら${todayStr()}）と各食品の日持ち目安日数（整数・日単位）を推定してください。
-・レジ袋、洗剤、ティッシュ、ポイント、合計金額、値引き、電話番号、店名などの非食品・明細情報は除外してください。
-
-OCRテキスト:
-${rawOcrText.slice(0, 3000)}
-
+このレシート画像から購入された「食品」の商品名一覧と、レシート記載の購入日（YYYY-MM-DD形式。不明なら${todayStr()}）を抽出してください。
+・略称やカタカナ表記は自然な食品名に変換してください。
+・レジ袋、洗剤、ティッシュ、ポイント、合計金額、値引きなどの非食品・明細情報は除外してください。
+・各食品の日持ち目安日数（整数・日単位）を推定してください。
 JSONのみを返してください:
 {"purchaseDate":"YYYY-MM-DD","foods":[{"name":"食品名","shelfDays":3}]}
 `.trim();
@@ -599,8 +597,16 @@ JSONのみを返してください:
       "Authorization": `Bearer ${apiKey}`
     },
     body: JSON.stringify({
-      model: modelId,
-      messages: [{ role: "user", content: prompt }],
+      model: DEFAULT_GROQ_VISION_MODEL,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: prompt },
+            { type: "image_url", image_url: { url: `data:${mimeType};base64,${base64Image}` } }
+          ]
+        }
+      ],
       temperature: 0.2
     })
   });
@@ -651,7 +657,7 @@ async function analyzeReceiptWithOcr(imageDataUrl, onProgress) {
   try {
     await worker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK });
     const { data } = await worker.recognize(imageDataUrl);
-    return data.text || "";
+    return parseOcrTextToFoods(data.text || "");
   } finally {
     await worker.terminate();
   }
@@ -1020,22 +1026,22 @@ analyzeReceiptBtn.addEventListener("click", async () => {
   const hasApiKey = Boolean((settings.apiKey || "").trim());
 
   try {
-    const rawOcrText = await analyzeReceiptWithOcr(receiptPreview.src, (pct) => {
-      scanStatus.textContent = `OCR解析中... (${pct}%)`;
-    });
-
     let result = null;
-    if (hasApiKey && rawOcrText.trim()) {
-      scanStatus.textContent = "AI（Groq）で食品名を整形中...";
+    if (hasApiKey) {
+      scanStatus.textContent = "AI（Groq）で画像を解析中...";
       try {
-        result = await refineOcrTextWithGroq(rawOcrText);
+        result = await analyzeReceiptWithGroq(uploadedReceiptBase64, uploadedReceiptMime);
       } catch (aiErr) {
-        console.warn("Groq整形エラー:", aiErr);
-        scanStatus.textContent = "AI整形に失敗したためOCR結果をそのまま使用します。";
-        result = parseOcrTextToFoods(rawOcrText);
+        console.warn("Groq画像解析エラー:", aiErr);
+        scanStatus.textContent = `${aiErr.message} → OCRに切り替えます...`;
+        result = await analyzeReceiptWithOcr(receiptPreview.src, (pct) => {
+          scanStatus.textContent = `OCR解析中... (${pct}%)`;
+        });
       }
     } else {
-      result = parseOcrTextToFoods(rawOcrText);
+      result = await analyzeReceiptWithOcr(receiptPreview.src, (pct) => {
+        scanStatus.textContent = `OCR解析中... (${pct}%)`;
+      });
     }
 
     detectedPurchaseDate.value = result.purchaseDate || todayStr();
