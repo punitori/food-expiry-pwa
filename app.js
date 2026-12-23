@@ -12,11 +12,22 @@ const STORAGE_KEYS = {
 const SAFETY_MARGIN_DAYS = -1; // 安全マージン -1日固定
 const FREEZE_EXTENSION_DAYS = 21; // 凍結スイッチON時の延長日数
 const NOTIFY_THRESHOLD_DAYS = 3; // 期限3日前通知
-const DEFAULT_OPENROUTER_MODEL = "openrouter/free"; // 料理提案用（テキスト）
-const DEFAULT_OPENROUTER_VISION_MODEL = "openrouter/free"; // レシート解析用（画像直接送信）
+const DEFAULT_OPENROUTER_MODEL = "google/gemini-3.8-flash"; // 料理提案用（テキスト）
+const DEFAULT_OPENROUTER_VISION_MODEL = "google/gemini-3.8-flash"; // レシート解析用（画像直接送信）
 const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
 
-const USER_COLORS = ["#1f6feb", "#18794e", "#c76a00", "#9b36b5", "#d93025", "#0b6bcb"];
+const USER_COLORS = [
+  "#1f6feb",
+  "#18794e",
+  "#c76a00",
+  "#9b36b5",
+  "#d93025",
+  "#0b6bcb",
+  "#00897b",
+  "#6d4c41"
+];
+
+const USER_MARKS = ["●", "▲", "■", "◆", "★", "▼", "◈", "❖"];
 
 const DEFAULT_SHELF_RULES = [
   { keywords: ["ひき肉", "ミンチ", "刺身", "生魚", "海鮮"], days: 2 },
@@ -58,6 +69,7 @@ let items = loadItems();
 let settings = loadSettings();
 let shareUsers = loadShareUsers();
 let activeUserId = loadActiveUserId(shareUsers);
+let shareViewFilter = "all"; // "all" = 全員（期限順） | ユーザーID = 一人ひとり表示
 
 let currentMode = "personal"; // "personal" | "sharehouse"
 
@@ -225,17 +237,32 @@ function buildOpenRouterHeaders(apiKey) {
   };
 }
 
+function pickNextUserAppearance(existingUsers) {
+  const usedColors = new Set(existingUsers.map((u) => u.color));
+  const usedMarks = new Set(existingUsers.map((u) => u.mark));
+  const color = USER_COLORS.find((c) => !usedColors.has(c)) || USER_COLORS[existingUsers.length % USER_COLORS.length];
+  const mark = USER_MARKS.find((m) => !usedMarks.has(m)) || USER_MARKS[existingUsers.length % USER_MARKS.length];
+  return { color, mark };
+}
+
 function loadShareUsers() {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.USERS);
     const parsed = raw ? JSON.parse(raw) : null;
-    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.map((u, idx) => ({
+        id: String(u.id || `u_${idx}`),
+        name: String(u.name || `メンバー${idx + 1}`),
+        color: u.color || USER_COLORS[idx % USER_COLORS.length],
+        mark: u.mark || USER_MARKS[idx % USER_MARKS.length]
+      }));
+    }
   } catch {
     // ignore
   }
   const defaults = [
-    { id: "u_tanaka", name: "田中", color: USER_COLORS[0], mark: "●" },
-    { id: "u_suzuki", name: "鈴木", color: USER_COLORS[1], mark: "▲" }
+    { id: "u_tanaka", name: "田中", color: USER_COLORS[0], mark: USER_MARKS[0] },
+    { id: "u_suzuki", name: "鈴木", color: USER_COLORS[1], mark: USER_MARKS[1] }
   ];
   localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(defaults));
   return defaults;
@@ -256,7 +283,7 @@ function saveActiveUserId() {
 }
 
 function getActiveUser() {
-  return shareUsers.find((u) => u.id === activeUserId) || shareUsers[0];
+  return shareUsers.find((u) => u.id === activeUserId) || shareUsers[0] || null;
 }
 
 function getUserById(userId) {
@@ -264,21 +291,38 @@ function getUserById(userId) {
 }
 
 function getCurrentOwnerId() {
-  return currentMode === "sharehouse" ? activeUserId : "personal";
+  if (currentMode !== "sharehouse") return "personal";
+  if (shareViewFilter !== "all" && getUserById(shareViewFilter)) {
+    return shareViewFilter;
+  }
+  return getActiveUser()?.id || shareUsers[0]?.id || "u_tanaka";
 }
 
 function getScopedInventory() {
-  const ownerId = getCurrentOwnerId();
+  if (currentMode === "personal") {
+    return items
+      .filter((item) => item.mode === "personal" && (item.ownerId || "personal") === "personal")
+      .map((item) => {
+        const expiryDate = computeExpiryDate(item.purchaseDate, item.shelfDays, item.isFrozen);
+        const remainingDays = diffDaysFromToday(expiryDate);
+        return { ...item, expiryDate, remainingDays };
+      })
+      .sort((a, b) => a.remainingDays - b.remainingDays);
+  }
+
+  const fallbackOwnerId = shareUsers[0]?.id || "u_tanaka";
   return items
     .filter((item) => {
-      if (item.mode !== currentMode) return false;
-      if ((item.ownerId || "personal") !== ownerId) return false;
-      return true;
+      if (item.mode !== "sharehouse") return false;
+      const normalizedOwner = getUserById(item.ownerId) ? item.ownerId : fallbackOwnerId;
+      if (shareViewFilter === "all") return true;
+      return normalizedOwner === shareViewFilter;
     })
     .map((item) => {
+      const normalizedOwner = getUserById(item.ownerId) ? item.ownerId : fallbackOwnerId;
       const expiryDate = computeExpiryDate(item.purchaseDate, item.shelfDays, item.isFrozen);
       const remainingDays = diffDaysFromToday(expiryDate);
-      return { ...item, expiryDate, remainingDays };
+      return { ...item, ownerId: normalizedOwner, expiryDate, remainingDays };
     })
     .sort((a, b) => a.remainingDays - b.remainingDays);
 }
@@ -313,19 +357,26 @@ function evaluateAndNotifyThreeDaysBefore(scopedItems, forceBrowserNotify = fals
   alertBanner.classList.toggle("urgent", hasExpiredOrToday);
 
   const scopeLabel = currentMode === "sharehouse"
-    ? `${getActiveUser()?.name || "ユーザー"}さんの在庫`
+    ? (shareViewFilter === "all"
+      ? "シェアハウス全員の在庫"
+      : `${getUserById(shareViewFilter)?.name || "ユーザー"}さんの在庫`)
     : "個人の在庫";
 
   const previewNames = targets
     .slice(0, 3)
-    .map((t) => `${t.name}(${t.remainingDays <= 0 ? "本日/超過" : `あと${t.remainingDays}日`})`)
+    .map((t) => {
+      const ownerPrefix = currentMode === "sharehouse" && shareViewFilter === "all"
+        ? `[${getUserById(t.ownerId)?.name || "未割当"}] `
+        : "";
+      return `${ownerPrefix}${t.name}(${t.remainingDays <= 0 ? "本日/超過" : `あと${t.remainingDays}日`})`;
+    })
     .join("、");
   alertTitle.textContent = `${scopeLabel}：期限3日以内の食品が${targets.length}件`;
   alertBody.textContent = `${previewNames}${targets.length > 3 ? " ほか" : ""} — まとめて消費レシピを確認しましょう。`;
 
   if (!("Notification" in window) || Notification.permission !== "granted") return;
 
-  const logKey = `${todayStr()}_${currentMode}_${getCurrentOwnerId()}`;
+  const logKey = `${todayStr()}_${currentMode}_${shareViewFilter}`;
   const lastLog = localStorage.getItem(STORAGE_KEYS.NOTIFY_LOG);
   if (!forceBrowserNotify && lastLog === logKey) return;
 
@@ -488,7 +539,9 @@ async function requestAiRecipes(scopedItems) {
 
 function renderRecipeSection(scopedItems) {
   const scopeText = currentMode === "sharehouse"
-    ? `${getActiveUser()?.mark || "●"} ${getActiveUser()?.name || "ユーザー"}さんが管理する食品から選定`
+    ? (shareViewFilter === "all"
+      ? "シェアハウス全員の在庫から期限が近い食品を選定"
+      : `${getUserById(shareViewFilter)?.mark || "●"} ${getUserById(shareViewFilter)?.name || "ユーザー"}さんの在庫から選定`)
     : "個人の在庫から期限が近い食品を選定";
   recipeScope.textContent = scopeText;
 
@@ -539,7 +592,7 @@ function renderBatchChecklist(scopedItems) {
   batchConsumeBox.classList.remove("hidden");
   batchCheckList.innerHTML = "";
 
-  scopedItems.slice(0, 10).forEach((item) => {
+  scopedItems.forEach((item) => {
     const label = document.createElement("label");
     label.className = "batch-chip";
 
@@ -551,8 +604,11 @@ function renderBatchChecklist(scopedItems) {
       else batchSelectedIds.delete(item.id);
     });
 
+    const ownerUser = currentMode === "sharehouse" ? getUserById(item.ownerId) : null;
+    const ownerPrefix = ownerUser && shareViewFilter === "all" ? `${ownerUser.mark}${ownerUser.name}：` : "";
+
     const span = document.createElement("span");
-    span.textContent = `${item.name}（残${item.remainingDays}日）`;
+    span.textContent = `${ownerPrefix}${item.name}（残${item.remainingDays}日）`;
 
     label.append(cb, span);
     batchCheckList.appendChild(label);
@@ -600,23 +656,34 @@ JSONのみを返してください:
 {"purchaseDate":"YYYY-MM-DD","foods":[{"name":"食品名","shelfDays":3}]}
 `.trim();
 
-  const response = await fetch(OPENROUTER_CHAT_URL, {
+  const payload = JSON.stringify({
+    model: modelId,
+    messages: [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: prompt },
+          { type: "image_url", image_url: { url: `data:${mimeType};base64,${base64Image}` } }
+        ]
+      }
+    ],
+    temperature: 0.2
+  });
+
+  let response = await fetch(OPENROUTER_CHAT_URL, {
     method: "POST",
     headers: buildOpenRouterHeaders(apiKey),
-    body: JSON.stringify({
-      model: modelId,
-      messages: [
-        {
-          role: "user",
-          content: [
-            { type: "text", text: prompt },
-            { type: "image_url", image_url: { url: `data:${mimeType};base64,${base64Image}` } }
-          ]
-        }
-      ],
-      temperature: 0.2
-    })
+    body: payload
   });
+
+  if (response.status === 503 || response.status === 429) {
+    await new Promise((r) => setTimeout(r, 800));
+    response = await fetch(OPENROUTER_CHAT_URL, {
+      method: "POST",
+      headers: buildOpenRouterHeaders(apiKey),
+      body: payload
+    });
+  }
 
   if (!response.ok) {
     const errBody = await response.text().catch(() => "");
@@ -704,13 +771,31 @@ function parseOcrTextToFoods(rawText) {
 // ==========================================
 function renderUserChips() {
   userChips.innerHTML = "";
+
+  // 全員（期限順）表示チップ
+  const allBtn = document.createElement("button");
+  allBtn.type = "button";
+  allBtn.className = `user-chip ${shareViewFilter === "all" ? "active" : ""}`;
+  allBtn.textContent = "全員（期限順）";
+  allBtn.addEventListener("click", () => {
+    shareViewFilter = "all";
+    batchSelectedIds.clear();
+    currentRecipeCandidates = [];
+    renderAll();
+  });
+  userChips.appendChild(allBtn);
+
+  // 各ユーザー（一人ひとり表示＋登録先選択）チップ
   shareUsers.forEach((user) => {
     const btn = document.createElement("button");
+    const isSelected = shareViewFilter === user.id;
     btn.type = "button";
-    btn.className = `user-chip ${user.id === activeUserId ? "active" : ""}`;
-    btn.innerHTML = `<span class="user-dot" style="background:${user.color}"></span>${escapeHtml(user.mark)} ${escapeHtml(user.name)}`;
+    btn.className = `user-chip ${isSelected ? "active" : ""}`;
+    btn.style.borderColor = user.color;
+    btn.innerHTML = `<span class="user-dot" style="background:${user.color}"></span><span style="color:${user.color};font-weight:700;">${escapeHtml(user.mark)}</span> ${escapeHtml(user.name)}`;
     btn.addEventListener("click", () => {
       activeUserId = user.id;
+      shareViewFilter = user.id;
       saveActiveUserId();
       batchSelectedIds.clear();
       currentRecipeCandidates = [];
@@ -821,7 +906,7 @@ function renderInventory(scopedItems) {
       : `あと${item.remainingDays}日`;
 
     const ownerBadgeHtml = ownerUser
-      ? `<span class="owner-badge" style="border:1px solid ${ownerUser.color}"><span class="user-dot" style="background:${ownerUser.color}"></span>${escapeHtml(ownerUser.mark)} ${escapeHtml(ownerUser.name)}</span>`
+      ? `<span class="owner-badge" style="border:1px solid ${ownerUser.color};color:${ownerUser.color}"><span class="user-dot" style="background:${ownerUser.color}"></span>${escapeHtml(ownerUser.mark)} ${escapeHtml(ownerUser.name)}</span>`
       : "";
 
     card.innerHTML = `
@@ -859,9 +944,14 @@ function renderAll() {
   } else {
     userBar.classList.remove("hidden");
     renderUserChips();
-    const u = getActiveUser();
-    inventoryTitle.textContent = `${u ? `${u.mark} ${u.name}` : "シェアハウス"}の在庫（期限順）`;
-    recipeTitle.textContent = `${u ? `${u.name}さん` : "シェアハウス"}の消費レシピ提案`;
+    if (shareViewFilter === "all") {
+      inventoryTitle.textContent = `シェアハウス全員の在庫（期限順・全${getScopedInventory().length}件）`;
+      recipeTitle.textContent = "シェアハウス全員・まとめて消費レシピ提案";
+    } else {
+      const u = getUserById(shareViewFilter) || getActiveUser();
+      inventoryTitle.textContent = `${u ? `${u.mark} ${u.name}` : "シェアハウス"}の在庫（期限順）`;
+      recipeTitle.textContent = `${u ? `${u.name}さん` : "シェアハウス"}の消費レシピ提案`;
+    }
   }
 
   const scopedItems = getScopedInventory();
@@ -892,6 +982,9 @@ modeBtns.forEach((btn) => {
     modeBtns.forEach((b) => b.classList.remove("active"));
     btn.classList.add("active");
     currentMode = btn.dataset.mode;
+    if (currentMode === "sharehouse") {
+      shareViewFilter = "all";
+    }
     batchSelectedIds.clear();
     selectedRecipeIndex = 0;
     currentRecipeCandidates = [];
@@ -902,16 +995,16 @@ modeBtns.forEach((btn) => {
 addUserBtn.addEventListener("click", () => {
   const name = newUserNameInput.value.trim();
   if (!name) return;
-  const idx = shareUsers.length;
-  const marks = ["●", "▲", "■", "◆", "★", "▼"];
+  const appearance = pickNextUserAppearance(shareUsers);
   const newUser = {
-    id: `u_${Date.now()}`,
+    id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
     name,
-    color: USER_COLORS[idx % USER_COLORS.length],
-    mark: marks[idx % marks.length]
+    color: appearance.color,
+    mark: appearance.mark
   };
   shareUsers.push(newUser);
   activeUserId = newUser.id;
+  shareViewFilter = newUser.id;
   saveShareUsers();
   saveActiveUserId();
   newUserNameInput.value = "";
@@ -921,7 +1014,8 @@ addUserBtn.addEventListener("click", () => {
 });
 
 editUserBtn.addEventListener("click", () => {
-  const user = getActiveUser();
+  const targetId = shareViewFilter !== "all" ? shareViewFilter : activeUserId;
+  const user = getUserById(targetId) || getActiveUser();
   if (!user) return;
   const nextName = prompt(`「${user.name}」さんの新しい名前を入力してください`, user.name);
   if (nextName === null) return;
@@ -940,7 +1034,8 @@ deleteUserBtn.addEventListener("click", () => {
     alert("最後の1人は削除できません。");
     return;
   }
-  const user = getActiveUser();
+  const targetId = shareViewFilter !== "all" ? shareViewFilter : activeUserId;
+  const user = getUserById(targetId) || getActiveUser();
   if (!user) return;
 
   const ownedCount = items.filter((it) => it.mode === "sharehouse" && it.ownerId === user.id).length;
@@ -953,6 +1048,7 @@ deleteUserBtn.addEventListener("click", () => {
   shareUsers = shareUsers.filter((u) => u.id !== user.id);
   items = items.filter((it) => !(it.mode === "sharehouse" && it.ownerId === user.id));
   activeUserId = shareUsers[0].id;
+  shareViewFilter = "all";
 
   saveShareUsers();
   saveItems();
