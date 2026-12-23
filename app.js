@@ -12,8 +12,8 @@ const STORAGE_KEYS = {
 const SAFETY_MARGIN_DAYS = -1; // 安全マージン -1日固定
 const FREEZE_EXTENSION_DAYS = 21; // 凍結スイッチON時の延長日数
 const NOTIFY_THRESHOLD_DAYS = 3; // 期限3日前通知
-const DEFAULT_OPENROUTER_MODEL = "openrouter/free";
-const OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions";
+const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
+const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 
 const USER_COLORS = ["#1f6feb", "#18794e", "#c76a00", "#9b36b5", "#d93025", "#0b6bcb"];
 
@@ -187,20 +187,24 @@ function saveItems() {
   localStorage.setItem(STORAGE_KEYS.ITEMS, JSON.stringify(items));
 }
 
+function normalizeModelId(rawModel) {
+  const trimmed = String(rawModel || "").trim();
+  if (!trimmed || /^https?:\/\//i.test(trimmed) || trimmed.includes("openrouter") || trimmed.endsWith(":free")) {
+    return DEFAULT_GROQ_MODEL;
+  }
+  return trimmed;
+}
+
 function loadSettings() {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.SETTINGS);
     const parsed = raw ? JSON.parse(raw) : {};
-    const rawModel = String(parsed.modelId || "").trim();
-    const safeModel = rawModel && !/^https?:\/\//i.test(rawModel)
-      ? rawModel
-      : DEFAULT_OPENROUTER_MODEL;
     return {
       apiKey: String(parsed.apiKey || "").trim(),
-      modelId: safeModel
+      modelId: normalizeModelId(parsed.modelId)
     };
   } catch {
-    return { apiKey: "", modelId: DEFAULT_OPENROUTER_MODEL };
+    return { apiKey: "", modelId: DEFAULT_GROQ_MODEL };
   }
 }
 
@@ -323,7 +327,7 @@ function evaluateAndNotifyThreeDaysBefore(scopedItems, forceBrowserNotify = fals
 }
 
 // ==========================================
-// 料理提案（AI優先＋ローカルフォールバック）＆一括消費
+// 料理提案（Groq AI優先＋ローカルフォールバック）＆一括消費
 // ==========================================
 function buildFallbackRecipeCandidates(scopedItems) {
   if (scopedItems.length === 0) return [];
@@ -357,10 +361,10 @@ function buildFallbackRecipeCandidates(scopedItems) {
   return top;
 }
 
-async function generateRecipesWithOpenRouter(scopedItems) {
+async function generateRecipesWithGroq(scopedItems) {
   const apiKey = (settings.apiKey || "").trim();
   if (!apiKey) throw new Error("APIキーが未設定です");
-  const modelId = (settings.modelId || DEFAULT_OPENROUTER_MODEL).trim();
+  const modelId = normalizeModelId(settings.modelId);
 
   const urgentItems = scopedItems.slice(0, 8);
   const itemLines = urgentItems
@@ -380,13 +384,11 @@ JSONのみを返してください:
 {"recipes":[{"name":"料理名","ingredients":["食材名1","食材名2"],"reason":"簡単なポイント"}]}
 `.trim();
 
-  const response = await fetch(OPENROUTER_CHAT_URL, {
+  const response = await fetch(GROQ_CHAT_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${apiKey}`,
-      "HTTP-Referer": window.location.origin || "http://localhost",
-      "X-Title": "Food Expiry Mobile"
+      "Authorization": `Bearer ${apiKey}`
     },
     body: JSON.stringify({
       model: modelId,
@@ -397,7 +399,7 @@ JSONのみを返してください:
 
   if (!response.ok) {
     const errBody = await response.text().catch(() => "");
-    throw new Error(`OpenRouterエラー (${response.status}): ${errBody.slice(0, 100)}`);
+    throw new Error(`Groqエラー (${response.status}): ${errBody.slice(0, 120)}`);
   }
 
   const data = await response.json();
@@ -452,10 +454,10 @@ async function requestAiRecipes(scopedItems) {
 
   isGeneratingRecipes = true;
   refreshRecipeBtn.disabled = true;
-  recipeSuggestions.innerHTML = `<p class="recipe-item-meta">AIが期限の近い食材から料理を考えています...</p>`;
+  recipeSuggestions.innerHTML = `<p class="recipe-item-meta">AI（Groq）が期限の近い食材から料理を考えています...</p>`;
 
   try {
-    const aiRecipes = await generateRecipesWithOpenRouter(scopedItems);
+    const aiRecipes = await generateRecipesWithGroq(scopedItems);
     if (aiRecipes.length > 0) {
       currentRecipeCandidates = aiRecipes;
       selectedRecipeIndex = 0;
@@ -464,7 +466,7 @@ async function requestAiRecipes(scopedItems) {
       currentRecipeCandidates = buildFallbackRecipeCandidates(scopedItems);
     }
   } catch (err) {
-    console.warn("AI料理提案エラー:", err);
+    console.warn("Groq料理提案エラー:", err);
     currentRecipeCandidates = buildFallbackRecipeCandidates(scopedItems);
     batchSelectedIds = new Set(currentRecipeCandidates[0]?.matchedIds || []);
   } finally {
@@ -548,7 +550,7 @@ function renderBatchChecklist(scopedItems) {
 }
 
 // ==========================================
-// 画像前処理・OpenRouter・OCR
+// 画像前処理・OCR・Groqテキスト整形
 // ==========================================
 function preprocessImageForUpload(dataUrl, maxWidth = 1080, quality = 0.82) {
   return new Promise((resolve, reject) => {
@@ -574,46 +576,38 @@ function preprocessImageForUpload(dataUrl, maxWidth = 1080, quality = 0.82) {
   });
 }
 
-async function analyzeReceiptWithOpenRouter(base64Image, mimeType) {
+async function refineOcrTextWithGroq(rawOcrText) {
   const apiKey = (settings.apiKey || "").trim();
   if (!apiKey) throw new Error("APIキーが未設定です");
-  const modelId = (settings.modelId || DEFAULT_OPENROUTER_MODEL).trim();
+  const modelId = normalizeModelId(settings.modelId);
 
   const prompt = `
-このレシート画像から購入された「食品」の商品名一覧と、レシート記載の購入日（YYYY-MM-DD形式。不明なら${todayStr()}）を抽出してください。
-・略称やカタカナ表記は自然な食品名に変換してください。
-・レジ袋、洗剤、ティッシュ、ポイント、合計金額、値引きなどの非食品・明細情報は除外してください。
-・各食品の日持ち目安日数（整数・日単位）を推定してください。
+以下はスーパーのレシートをOCRで読み取ったテキストです。誤字や略称を自然な日本語の「食品名」に補正し、購入日（YYYY-MM-DD形式。不明なら${todayStr()}）と各食品の日持ち目安日数（整数・日単位）を推定してください。
+・レジ袋、洗剤、ティッシュ、ポイント、合計金額、値引き、電話番号、店名などの非食品・明細情報は除外してください。
+
+OCRテキスト:
+${rawOcrText.slice(0, 3000)}
+
 JSONのみを返してください:
 {"purchaseDate":"YYYY-MM-DD","foods":[{"name":"食品名","shelfDays":3}]}
 `.trim();
 
-  const response = await fetch(OPENROUTER_CHAT_URL, {
+  const response = await fetch(GROQ_CHAT_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "Authorization": `Bearer ${apiKey}`,
-      "HTTP-Referer": window.location.origin || "http://localhost",
-      "X-Title": "Food Expiry Mobile"
+      "Authorization": `Bearer ${apiKey}`
     },
     body: JSON.stringify({
       model: modelId,
-      messages: [
-        {
-          role: "user",
-          content: [
-            { type: "text", text: prompt },
-            { type: "image_url", image_url: { url: `data:${mimeType};base64,${base64Image}` } }
-          ]
-        }
-      ],
+      messages: [{ role: "user", content: prompt }],
       temperature: 0.2
     })
   });
 
   if (!response.ok) {
     const errBody = await response.text().catch(() => "");
-    throw new Error(`OpenRouterエラー (${response.status}): ${errBody.slice(0, 120)}`);
+    throw new Error(`Groqエラー (${response.status}): ${errBody.slice(0, 120)}`);
   }
 
   const data = await response.json();
@@ -657,7 +651,7 @@ async function analyzeReceiptWithOcr(imageDataUrl, onProgress) {
   try {
     await worker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK });
     const { data } = await worker.recognize(imageDataUrl);
-    return parseOcrTextToFoods(data.text || "");
+    return data.text || "";
   } finally {
     await worker.terminate();
   }
@@ -873,7 +867,7 @@ function escapeHtml(str) {
 
 function updateEngineBadge() {
   const hasKey = Boolean((settings.apiKey || "").trim());
-  engineBadge.textContent = hasKey ? "OpenRouter AI" : "OCR";
+  engineBadge.textContent = hasKey ? "Groq AI" : "OCR";
   engineBadge.classList.toggle("ai-active", hasKey);
 }
 
@@ -974,11 +968,8 @@ testNotifyBtn.addEventListener("click", () => {
 toggleSettingsBtn.addEventListener("click", () => settingsPanel.classList.toggle("hidden"));
 
 saveSettingsBtn.addEventListener("click", () => {
-  const nextModel = apiKeyInput ? modelIdInput.value.trim() : "";
   settings.apiKey = apiKeyInput.value.trim();
-  settings.modelId = nextModel && !/^https?:\/\//i.test(nextModel)
-    ? nextModel
-    : DEFAULT_OPENROUTER_MODEL;
+  settings.modelId = normalizeModelId(modelIdInput.value);
   modelIdInput.value = settings.modelId;
   saveSettings();
   updateEngineBadge();
@@ -1029,37 +1020,22 @@ analyzeReceiptBtn.addEventListener("click", async () => {
   const hasApiKey = Boolean((settings.apiKey || "").trim());
 
   try {
+    const rawOcrText = await analyzeReceiptWithOcr(receiptPreview.src, (pct) => {
+      scanStatus.textContent = `OCR解析中... (${pct}%)`;
+    });
+
     let result = null;
-    if (hasApiKey) {
-      scanStatus.textContent = "AIで解析中...";
+    if (hasApiKey && rawOcrText.trim()) {
+      scanStatus.textContent = "AI（Groq）で食品名を整形中...";
       try {
-        result = await analyzeReceiptWithOpenRouter(uploadedReceiptBase64, uploadedReceiptMime);
+        result = await refineOcrTextWithGroq(rawOcrText);
       } catch (aiErr) {
-        const isTransient = /503|429|502|504/.test(String(aiErr.message || ""));
-        if (isTransient) {
-          scanStatus.textContent = "AIが混雑中のため再試行しています...";
-          await new Promise((r) => setTimeout(r, 1500));
-          try {
-            result = await analyzeReceiptWithOpenRouter(uploadedReceiptBase64, uploadedReceiptMime);
-          } catch (retryErr) {
-            console.warn("OpenRouter再試行エラー:", retryErr);
-            scanStatus.textContent = "AIが利用できないためOCRに切り替えました。";
-            result = await analyzeReceiptWithOcr(receiptPreview.src, (pct) => {
-              scanStatus.textContent = `OCR解析中... (${pct}%)`;
-            });
-          }
-        } else {
-          console.warn("OpenRouter解析エラー:", aiErr);
-          scanStatus.textContent = `${aiErr.message} → OCRに切り替えます...`;
-          result = await analyzeReceiptWithOcr(receiptPreview.src, (pct) => {
-            scanStatus.textContent = `OCR解析中... (${pct}%)`;
-          });
-        }
+        console.warn("Groq整形エラー:", aiErr);
+        scanStatus.textContent = "AI整形に失敗したためOCR結果をそのまま使用します。";
+        result = parseOcrTextToFoods(rawOcrText);
       }
     } else {
-      result = await analyzeReceiptWithOcr(receiptPreview.src, (pct) => {
-        scanStatus.textContent = `OCR解析中... (${pct}%)`;
-      });
+      result = parseOcrTextToFoods(rawOcrText);
     }
 
     detectedPurchaseDate.value = result.purchaseDate || todayStr();
@@ -1202,7 +1178,7 @@ inventoryList.addEventListener("click", (e) => {
 // ==========================================
 function init() {
   apiKeyInput.value = settings.apiKey || "";
-  modelIdInput.value = settings.modelId || DEFAULT_OPENROUTER_MODEL;
+  modelIdInput.value = settings.modelId || DEFAULT_GROQ_MODEL;
   updateEngineBadge();
   updateNotifyButtonLabel();
   renderAll();
